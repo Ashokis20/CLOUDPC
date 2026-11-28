@@ -1,5 +1,4 @@
-
-name: win 11 + tailscale + Download.bat script
+name: win 11 + tailscale + RDP + SSH + Mosh
 
 on:
   workflow_dispatch:
@@ -18,102 +17,49 @@ jobs:
 
     steps:
 
-      # ==========================================
       # 1. CONFIGURE WINDOWS REMOTE DESKTOP
-      # ==========================================
-
       - name: Configure Windows RDP
         shell: powershell
         run: |
-          Write-Host "Configuring Remote Desktop..."
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name 'fDenyTSConnections' -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name 'UserAuthentication' -Value 1 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name 'SecurityLayer' -Value 1 -Force
 
-          Set-ItemProperty `
-            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
-            -Name 'fDenyTSConnections' -Value 0 -Force
+          Disable-NetFirewallRule -DisplayGroup "Remote Desktop" -ErrorAction SilentlyContinue
+          Remove-NetFirewallRule -DisplayName "RDP-Tailscale-Only" -ErrorAction SilentlyContinue
 
-          Set-ItemProperty `
-            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
-            -Name 'UserAuthentication' -Value 1 -Force
-
-          Set-ItemProperty `
-            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
-            -Name 'SecurityLayer' -Value 1 -Force
-
-          # Disable broad built-in inbound RDP rules.
-          Disable-NetFirewallRule -DisplayGroup "Remote Desktop" `
-            -ErrorAction SilentlyContinue
-
-          # Remove old custom rules.
-          Remove-NetFirewallRule -DisplayName "RDP-Tailscale-Only" `
-            -ErrorAction SilentlyContinue
-
-          # Permit RDP only from Tailscale IPv4 addresses.
-          New-NetFirewallRule `
-            -DisplayName "RDP-Tailscale-Only" `
-            -Direction Inbound `
-            -Action Allow `
-            -Protocol TCP `
-            -LocalPort 3389 `
-            -RemoteAddress "100.64.0.0/10" `
-            -Profile Any
+          New-NetFirewallRule -DisplayName "RDP-Tailscale-Only" -Direction Inbound -Action Allow `
+            -Protocol TCP -LocalPort 3389 -RemoteAddress "100.64.0.0/10" -Profile Any
 
           Set-Service -Name TermService -StartupType Automatic
           Start-Service -Name TermService
-
           Write-Host "RDP configuration completed."
 
-      # ==========================================
       # 2. CREATE RDP ADMINISTRATOR ACCOUNT
-      # ==========================================
-
       - name: Create RDP User
         shell: powershell
-        env:
-          RDP_PASSWORD: "MR.English2008"
         run: |
           $password = "MR.English2008"
 
-          if ([string]::IsNullOrWhiteSpace($password)) {
-              throw "Missing GitHub secret: RDP_PASSWORD"
-          }
-
-          $securePass = ConvertTo-SecureString `
-            $password -AsPlainText -Force
-
-          $user = Get-LocalUser -Name "RDP" `
-            -ErrorAction SilentlyContinue
+          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
+          $user = Get-LocalUser -Name "RDP" -ErrorAction SilentlyContinue
 
           if ($null -eq $user) {
-              New-LocalUser `
-                -Name "RDP" `
-                -Password $securePass `
-                -PasswordNeverExpires `
-                -UserMayNotChangePassword
+              New-LocalUser -Name "RDP" -Password $securePass -PasswordNeverExpires -UserMayNotChangePassword | Out-Null
           }
           else {
-              Set-LocalUser `
-                -Name "RDP" `
-                -Password $securePass `
-                -PasswordNeverExpires $true `
-                -UserMayChangePassword $false
+              Set-LocalUser -Name "RDP" -Password $securePass -PasswordNeverExpires $true -UserMayChangePassword $false
           }
 
           foreach ($group in @("Administrators", "Remote Desktop Users")) {
               $members = Get-LocalGroupMember -Group $group
-
-              if (-not ($members | Where-Object {
-                  $_.Name -match '\\RDP$'
-              })) {
+              if (-not ($members | Where-Object { $_.Name -match '\\RDP$' })) {
                   Add-LocalGroupMember -Group $group -Member "RDP"
               }
           }
-
           Write-Host "RDP account configured successfully."
 
-      # ==========================================
       # 3. INSTALL AND CONNECT TAILSCALE
-      # ==========================================
-
       - name: Connect Tailscale
         uses: tailscale/github-action@v4
         with:
@@ -122,213 +68,200 @@ jobs:
           version: latest
           log-mode: normal
 
-      # ==========================================
       # 4. GET TAILSCALE IP ADDRESS
-      # ==========================================
-
       - name: Get Tailscale IP
         id: tailscale
         shell: powershell
         run: |
           $tsExe = "$env:ProgramFiles\Tailscale\tailscale.exe"
-
           if (-not (Test-Path $tsExe)) {
-              $command = Get-Command tailscale.exe `
-                -ErrorAction SilentlyContinue
-
-              if ($command) {
-                  $tsExe = $command.Source
-              }
-              else {
-                  throw "Tailscale executable not found."
-              }
+              $command = Get-Command tailscale.exe -ErrorAction SilentlyContinue
+              if ($command) { $tsExe = $command.Source }
+              else { throw "Tailscale executable not found." }
           }
 
           $tsIP = $null
-
           for ($i = 1; $i -le 30; $i++) {
               $result = & $tsExe ip -4 2>$null
-
               if ($LASTEXITCODE -eq 0 -and $result) {
                   $candidate = "$result".Trim()
-
-                  if ($candidate -match '^100\.\d+\.\d+\.\d+$') {
-                      $tsIP = $candidate
-                      break
-                  }
+                  if ($candidate -match '^100\.\d+\.\d+\.\d+$') { $tsIP = $candidate; break }
               }
-
               Write-Host "Waiting for Tailscale IP... $i/30"
               Start-Sleep -Seconds 5
           }
-
-          if (-not $tsIP) {
-              throw "Could not obtain Tailscale IPv4 address."
-          }
+          if (-not $tsIP) { throw "Could not obtain Tailscale IPv4 address." }
 
           "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
           "ip=$tsIP" >> $env:GITHUB_OUTPUT
-
           Write-Host "Tailscale IP: $tsIP"
 
-          @"
-          ## Cloud Desktop Connection
-
-          | Setting | Value |
-          |---|---|
-          | Address | ${tsIP}:3389 |
-          | Username | RDP |
-          | Password | Your GitHub RDP_PASSWORD secret |
-          | Network | Tailscale |
-          | Runner | Windows Server 2022 |
-          | Session | Up to 350 minutes |
-
-          Connect using an RDP client on your Android device.
-          "@ >> $env:GITHUB_STEP_SUMMARY
-
-      # ==========================================
       # 5. VERIFY RDP LISTENER
-      # ==========================================
-
       - name: Verify RDP Service
         shell: powershell
         run: |
-          Write-Host "Checking RDP service..."
-
           $ready = $false
-
           for ($i = 1; $i -le 30; $i++) {
-              $listener = Get-NetTCPConnection `
-                -LocalPort 3389 `
-                -State Listen `
-                -ErrorAction SilentlyContinue
-
-              if ($listener) {
-                  $ready = $true
-                  break
-              }
-
+              $listener = Get-NetTCPConnection -LocalPort 3389 -State Listen -ErrorAction SilentlyContinue
+              if ($listener) { $ready = $true; break }
               Write-Host "Waiting for RDP listener... $i/30"
               Start-Sleep -Seconds 5
           }
-
-          if (-not $ready) {
-              throw "RDP is not listening on port 3389."
-          }
-
+          if (-not $ready) { throw "RDP is not listening on port 3389." }
           Write-Host "RDP listener is active."
 
-      # ==========================================
-      # 6. DOWNLOAD YOUR ORIGINAL DOWNLOADS.BAT
-      # ==========================================
+      # 6. OPENSSH SERVER (port 22, Tailscale-only)
+      - name: Install and configure OpenSSH Server
+        shell: powershell
+        env:
+          SSH_PUBLIC_KEY: ${{ secrets.SSH_PUBLIC_KEY }}
+        run: |
+          $ErrorActionPreference = "Continue"
 
+          if (-not (Get-Service sshd -ErrorAction SilentlyContinue)) {
+              Write-Host "Installing OpenSSH Server via Windows capability..."
+              try {
+                  Add-WindowsCapability -Online -Name "OpenSSH.Server~~~~0.0.1.0" | Out-Null
+              } catch {
+                  Write-Warning "Capability install failed: $($_.Exception.Message)"
+              }
+          }
+          if (-not (Get-Service sshd -ErrorAction SilentlyContinue)) {
+              Write-Host "Falling back to Chocolatey..."
+              choco install openssh -y --no-progress --params '"/SSHServerFeature"'
+          }
+          if (-not (Get-Service sshd -ErrorAction SilentlyContinue)) {
+              throw "OpenSSH Server could not be installed."
+          }
+
+          Set-Service -Name sshd -StartupType Automatic
+          Start-Service sshd
+
+          # PowerShell as default SSH shell
+          New-Item -Path "HKLM:\SOFTWARE\OpenSSH" -Force | Out-Null
+          New-ItemProperty -Path "HKLM:\SOFTWARE\OpenSSH" -Name DefaultShell `
+            -Value "C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" -PropertyType String -Force | Out-Null
+
+          # Password + key auth on
+          $cfg = "$env:ProgramData\ssh\sshd_config"
+          if (Test-Path $cfg) {
+              $text = Get-Content $cfg -Raw
+              $text = $text -replace '(?m)^\s*#?\s*PasswordAuthentication\s+.*$', 'PasswordAuthentication yes'
+              $text = $text -replace '(?m)^\s*#?\s*PubkeyAuthentication\s+.*$', 'PubkeyAuthentication yes'
+              Set-Content -Path $cfg -Value $text -Encoding ascii
+          }
+
+          # Optional: key login via SSH_PUBLIC_KEY secret
+          if (-not [string]::IsNullOrWhiteSpace($env:SSH_PUBLIC_KEY)) {
+              $akFile = "$env:ProgramData\ssh\administrators_authorized_keys"
+              Set-Content -Path $akFile -Value $env:SSH_PUBLIC_KEY.Trim() -Encoding ascii
+              icacls.exe $akFile /inheritance:r /grant "Administrators:F" /grant "SYSTEM:F" | Out-Null
+              Write-Host "Public key installed."
+          }
+
+          # Firewall: SSH only from Tailscale
+          Get-NetFirewallRule -DisplayName "OpenSSH-Server-In-TCP" -ErrorAction SilentlyContinue | Disable-NetFirewallRule
+          Remove-NetFirewallRule -DisplayName "SSH-Tailscale-Only" -ErrorAction SilentlyContinue
+          New-NetFirewallRule -DisplayName "SSH-Tailscale-Only" -Direction Inbound -Action Allow `
+            -Protocol TCP -LocalPort 22 -RemoteAddress "100.64.0.0/10" -Profile Any
+
+          Restart-Service sshd
+          Start-Sleep -Seconds 3
+          if (-not (Get-NetTCPConnection -LocalPort 22 -State Listen -ErrorAction SilentlyContinue)) {
+              throw "sshd is not listening on port 22."
+          }
+          Write-Host "OpenSSH server is running."
+
+      # 7. MOSH (via Cygwin) - best effort, never breaks the session
+      - name: Install Mosh server (Cygwin)
+        continue-on-error: true
+        shell: powershell
+        run: |
+          $setup = "$env:TEMP\cygwin-setup.exe"
+          Invoke-WebRequest -Uri "https://www.cygwin.com/setup-x86_64.exe" -OutFile $setup
+
+          Start-Process -FilePath $setup -Wait -ArgumentList @(
+              "-q", "-n", "-N", "-d",
+              "-R", "C:\cygwin64",
+              "-l", "$env:TEMP\cygwin-pkgs",
+              "-s", "https://mirrors.kernel.org/sourceware/cygwin/",
+              "-P", "mosh"
+          )
+
+          if (-not (Test-Path "C:\cygwin64\bin\mosh-server.exe")) {
+              throw "mosh-server was not installed."
+          }
+
+          $machinePath = [Environment]::GetEnvironmentVariable("Path", "Machine")
+          if ($machinePath -notlike "*C:\cygwin64\bin*") {
+              [Environment]::SetEnvironmentVariable("Path", "$machinePath;C:\cygwin64\bin", "Machine")
+          }
+          [Environment]::SetEnvironmentVariable("LANG", "en_US.UTF-8", "Machine")
+          [Environment]::SetEnvironmentVariable("LC_ALL", "en_US.UTF-8", "Machine")
+
+          Remove-NetFirewallRule -DisplayName "Mosh-Tailscale-Only" -ErrorAction SilentlyContinue
+          New-NetFirewallRule -DisplayName "Mosh-Tailscale-Only" -Direction Inbound -Action Allow `
+            -Protocol UDP -LocalPort 60000-61000 -RemoteAddress "100.64.0.0/10" -Profile Any
+
+          Restart-Service sshd
+          Write-Host "Mosh server installed."
+
+      # 8. DOWNLOADS.BAT (non-blocking, runs at RDP login)
       - name: Configure Downloads.bat
         shell: powershell
         run: |
-          $rdpProfile = "C:\Users\RDP"
-
-          $startupPath = Join-Path `
-            $rdpProfile `
-            "AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup"
-
+          $startupPath = "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp"
+          $downloadPath = Join-Path $startupPath "Downloads.bat"
           $downloadUrl = "https://gitlab.com/MR.English2008/pcme_rdp/-/raw/main/Downloads.bat"
 
-          $downloadPath = Join-Path `
-            $startupPath "Downloads.bat"
+          New-Item -ItemType Directory -Path $startupPath -Force | Out-Null
 
-          Write-Host "Waiting for RDP user profile..."
-
-          while ($true) {
-
-              if (Test-Path $rdpProfile) {
-
-                  try {
-
-                      New-Item `
-                        -ItemType Directory `
-                        -Path $startupPath `
-                        -Force | Out-Null
-
-                      Invoke-WebRequest `
-                        -Uri $downloadUrl `
-                        -OutFile $downloadPath
-
-                      if ((Get-Item $downloadPath).Length -eq 0) {
-                          throw "Downloads.bat is empty."
-                      }
-
-                      Write-Host "Downloads.bat downloaded successfully."
-
-                      # Execute as the workflow runner account.
-                      # Review the remote batch file before running it.
-                      & $env:ComSpec /c "`"$downloadPath`""
-
-                      if ($LASTEXITCODE -ne 0) {
-                          throw "Downloads.bat returned exit code $LASTEXITCODE"
-                      }
-
-                      Write-Host "Downloads.bat execution completed."
-
-                      break
-
-                  }
-                  catch {
-                      Write-Error "Downloads.bat error: $($_.Exception.Message)"
-                      throw
-                  }
+          $ok = $false
+          for ($i = 1; $i -le 3; $i++) {
+              try {
+                  Invoke-WebRequest -Uri $downloadUrl -OutFile $downloadPath -UseBasicParsing
+                  if ((Get-Item $downloadPath).Length -gt 0) { $ok = $true; break }
+              } catch {
+                  Write-Warning "Download attempt $i failed: $($_.Exception.Message)"
               }
-
-              Write-Host "[$(Get-Date)] Waiting for first RDP login..."
-              Start-Sleep -Seconds 30
+              Start-Sleep -Seconds 5
           }
 
-      # ==========================================
-      # 7. KEEP CLOUD PC RUNNING
-      # ==========================================
+          if ($ok) { Write-Host "Downloads.bat installed to Startup (runs at RDP login)." }
+          else     { Write-Warning "Downloads.bat could not be downloaded; continuing without it." }
 
+      # 9. SUMMARY + KEEP CLOUD PC RUNNING
       - name: Maintain Cloud Desktop
         shell: powershell
         run: |
+          $ip = $env:TAILSCALE_IP
+
           Write-Host ""
           Write-Host "===================================="
           Write-Host "       CLOUD DESKTOP READY"
           Write-Host "===================================="
-
-          Write-Host "Address: $env:TAILSCALE_IP`:3389"
-          Write-Host "Username: RDP"
-          Write-Host "Password: GitHub RDP_PASSWORD secret"
+          Write-Host "RDP : ${ip}:3389   (user: RDP)"
+          Write-Host "SSH : ssh RDP@${ip}"
+          Write-Host "MOSH: mosh RDP@${ip}"
           Write-Host "===================================="
 
           @"
-          ## Session Status
+          ## Cloud Desktop Ready
 
-          **Status:** Running
+          | Service | Connect with |
+          |---|---|
+          | RDP | ${ip}:3389 (Windows App on Android) |
+          | SSH | ssh RDP@${ip} (Termius, port 22) |
+          | Mosh | mosh RDP@${ip} (Termius, enable Mosh) |
 
-          **RDP address:** $env:TAILSCALE_IP`:3389
-
-          **Username:** RDP
-
-          Keep this workflow running while using the desktop.
+          Username: RDP | Network: Tailscale
           "@ >> $env:GITHUB_STEP_SUMMARY
 
           while ($true) {
-
-              $service = Get-Service TermService
-
-              if ($service.Status -ne "Running") {
-                  Start-Service TermService
+              foreach ($svc in @("TermService", "sshd")) {
+                  $s = Get-Service $svc -ErrorAction SilentlyContinue
+                  if ($s -and $s.Status -ne "Running") { Start-Service $svc }
               }
-
-              $listener = Get-NetTCPConnection `
-                -LocalPort 3389 `
-                -State Listen `
-                -ErrorAction SilentlyContinue
-
-              if (-not $listener) {
-                  Write-Warning "RDP listener is currently unavailable."
-              }
-
               Write-Host "[$(Get-Date)] Cloud PC is running."
               Start-Sleep -Seconds 60
           }
-          
