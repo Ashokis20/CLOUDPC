@@ -612,18 +612,19 @@ jobs:
           sudo ln -sf "$MOSH_BIN" /usr/local/bin/mosh-server
           echo "Mosh server installed at $MOSH_BIN"
 
-      - name: Enable VNC for aVNC (Screen Sharing)
+      - name: Enable VNC for AVNC (Screen Sharing)
         continue-on-error: true
         env:
           RDP_PASS: MR.English2008
         run: |
-          # Legacy VNC password (works with aVNC). VNC passwords are limited to 8 characters.
+          # Legacy VNC password (max 8 chars) AND macOS user login both enabled
           VNC_PASS="${RDP_PASS:0:8}"
           sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart \
-            -activate -configure -access -on \
+            -activate -configure \
+            -allowAccessFor -allUsers -privs -all \
             -clientopts -setvnclegacy -vnclegacy yes \
             -clientopts -setvncpw -vncpw "$VNC_PASS" \
-            -restart -agent -privs -all
+            -restart -agent
           sleep 3
           if sudo lsof -iTCP:5900 -sTCP:LISTEN >/dev/null 2>&1; then
             echo "VNC is listening on 5900."
@@ -649,8 +650,9 @@ jobs:
 
           echo "===================================="
           echo "  macOS READY ($RUNNER_LABEL)"
-          echo "aVNC: Address $IP | Port 5900 | Password = first 8 chars of your password"
-          echo "      VNC server: $VNC_STATE"
+          echo "AVNC: Address $IP | Port 5900 | VNC server: $VNC_STATE"
+          echo "      Login A: user rdp + full password (force macOS 30 type)"
+          echo "      Login B: password only = first 8 chars"
           echo "SSH : ssh rdp@$IP"
           echo "MOSH: mosh rdp@$IP"
           echo "===================================="
@@ -660,11 +662,11 @@ jobs:
             echo ""
             echo "| Service | Connect with |"
             echo "|---|---|"
-            echo "| aVNC | Address: $IP, Port: 5900, Password: first 8 characters ($VNC_STATE) |"
+            echo "| AVNC | Address: $IP, Port: 5900 ($VNC_STATE), user rdp + full password |"
             echo "| SSH | ssh rdp@$IP (Termius, port 22) |"
             echo "| Mosh | mosh rdp@$IP (Termius, enable Mosh) |"
             echo ""
-            echo "Username: rdp | Network: Tailscale"
+            echo "Network: Tailscale"
           } >> "$GITHUB_STEP_SUMMARY"
 
           while true; do
