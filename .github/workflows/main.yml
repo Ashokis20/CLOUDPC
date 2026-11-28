@@ -1,7 +1,15 @@
-name: win 11 + tailscale + Download.bat script 
+
+name: win 11 + tailscale + Download.bat script
 
 on:
   workflow_dispatch:
+
+concurrency:
+  group: cloud-rdp-session
+  cancel-in-progress: true
+
+permissions:
+  contents: read
 
 jobs:
   secure-rdp:
@@ -9,125 +17,318 @@ jobs:
     timeout-minutes: 350
 
     steps:
-      - name: Configure Core RDP Settings
+
+      # ==========================================
+      # 1. CONFIGURE WINDOWS REMOTE DESKTOP
+      # ==========================================
+
+      - name: Configure Windows RDP
+        shell: powershell
         run: |
-          # Enable Remote Desktop and disable Network Level Authentication (if needed)
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
-                             -Name "fDenyTSConnections" -Value 0 -Force
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
-                             -Name "UserAuthentication" -Value 0 -Force
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
-                             -Name "SecurityLayer" -Value 0 -Force
+          Write-Host "Configuring Remote Desktop..."
 
-          # Remove any existing rule with the same name to avoid duplication
-          netsh advfirewall firewall delete rule name="RDP-Tailscale"
-         
-          # For testing, allow any incoming connection on port 3389
-          netsh advfirewall firewall add rule name="RDP-Tailscale" `
-            dir=in action=allow protocol=TCP localport=3389
+          Set-ItemProperty `
+            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+            -Name 'fDenyTSConnections' -Value 0 -Force
 
-          # (Optional) Restart the Remote Desktop service to ensure changes take effect
-          Restart-Service -Name TermService -Force
+          Set-ItemProperty `
+            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+            -Name 'UserAuthentication' -Value 1 -Force
 
-      - name: Create RDP User with Fixed Password
+          Set-ItemProperty `
+            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+            -Name 'SecurityLayer' -Value 1 -Force
+
+          # Disable broad built-in inbound RDP rules.
+          Disable-NetFirewallRule -DisplayGroup "Remote Desktop" `
+            -ErrorAction SilentlyContinue
+
+          # Remove old custom rules.
+          Remove-NetFirewallRule -DisplayName "RDP-Tailscale-Only" `
+            -ErrorAction SilentlyContinue
+
+          # Permit RDP only from Tailscale IPv4 addresses.
+          New-NetFirewallRule `
+            -DisplayName "RDP-Tailscale-Only" `
+            -Direction Inbound `
+            -Action Allow `
+            -Protocol TCP `
+            -LocalPort 3389 `
+            -RemoteAddress "100.64.0.0/10" `
+            -Profile Any
+
+          Set-Service -Name TermService -StartupType Automatic
+          Start-Service -Name TermService
+
+          Write-Host "RDP configuration completed."
+
+      # ==========================================
+      # 2. CREATE RDP ADMINISTRATOR ACCOUNT
+      # ==========================================
+
+      - name: Create RDP User
+        shell: powershell
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
         run: |
-          $password = "MR.English2008"
-          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
-          if (-not (Get-LocalUser -Name "RDP" -ErrorAction SilentlyContinue)) {
-              New-LocalUser -Name "RDP" -Password $securePass -AccountNeverExpires
+          $password = $env:RDP_PASSWORD
+
+          if ([string]::IsNullOrWhiteSpace($password)) {
+              throw "Missing GitHub secret: RDP_PASSWORD"
           }
-          Add-LocalGroupMember -Group "Administrators" -Member "RDP"
-          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "RDP"
-         
-          echo "RDP_CREDS=User: RDP | Password: $password" >> $env:GITHUB_ENV
-         
-          if (-not (Get-LocalUser -Name "RDP")) {
-              Write-Error "User creation failed"
-              exit 1
+
+          $securePass = ConvertTo-SecureString `
+            $password -AsPlainText -Force
+
+          $user = Get-LocalUser -Name "RDP" `
+            -ErrorAction SilentlyContinue
+
+          if ($null -eq $user) {
+              New-LocalUser `
+                -Name "RDP" `
+                -Password $securePass `
+                -PasswordNeverExpires `
+                -UserMayNotChangePassword
+          }
+          else {
+              Set-LocalUser `
+                -Name "RDP" `
+                -Password $securePass `
+                -PasswordNeverExpires $true `
+                -UserMayChangePassword $false
           }
 
-      - name: Install Tailscale
-        run: |
-          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
-          $installerPath = "$env:TEMP\tailscale.msi"
-         
-          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
-          Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
-          Remove-Item $installerPath -Force
+          foreach ($group in @("Administrators", "Remote Desktop Users")) {
+              $members = Get-LocalGroupMember -Group $group
 
-      - name: Establish Tailscale Connection
-        run: |
-          # Bring up Tailscale with the provided auth key and set a unique hostname
-          & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=${{ secrets.TAILSCALE_AUTHKEY }} --hostname=gh-runner-$env:GITHUB_RUN_ID
-         
-          # Wait for Tailscale to assign an IP
-          $tsIP = $null
-          $retries = 0
-          while (-not $tsIP -and $retries -lt 10) {
-              $tsIP = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
-              Start-Sleep -Seconds 5
-              $retries++
+              if (-not ($members | Where-Object {
+                  $_.Name -match '\\RDP$'
+              })) {
+                  Add-LocalGroupMember -Group $group -Member "RDP"
+              }
           }
-         
-          if (-not $tsIP) {
-              Write-Error "Tailscale IP not assigned. Exiting."
-              exit 1
-          }
-          echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
-     
-      - name: Verify RDP Accessibility
+
+          Write-Host "RDP account configured successfully."
+
+      # ==========================================
+      # 3. INSTALL AND CONNECT TAILSCALE
+      # ==========================================
+
+      - name: Connect Tailscale
+        uses: tailscale/github-action@v4
+        with:
+          authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
+          hostname: gh-rdp-${{ github.run_id }}
+          version: latest
+          log-mode: normal
+
+      # ==========================================
+      # 4. GET TAILSCALE IP ADDRESS
+      # ==========================================
+
+      - name: Get Tailscale IP
+        id: tailscale
+        shell: powershell
         run: |
-          Write-Host "Tailscale IP: $env:TAILSCALE_IP"
-         
-          # Test connectivity using Test-NetConnection against the Tailscale IP on port 3389
-          $testResult = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389
-          if (-not $testResult.TcpTestSucceeded) {
-              Write-Error "TCP connection to RDP port 3389 failed"
-              exit 1
-          }
-          Write-Host "TCP connectivity successful!"
+          $tsExe = "$env:ProgramFiles\Tailscale\tailscale.exe"
 
-      - name: Maintain Connection + Watch RDP User
-        run: |
-          Write-Host "`n=== RDP ACCESS ==="
-          Write-Host "Address: $env:TAILSCALE_IP"
-          Write-Host "Username: RDP"
-          Write-Host "Password: $(echo $env:RDP_CREDS)"
-          Write-Host "==================`n"
+          if (-not (Test-Path $tsExe)) {
+              $command = Get-Command tailscale.exe `
+                -ErrorAction SilentlyContinue
 
-          $rdpProfile = "C:\Users\RDP"
-          $startupPath = "$rdpProfile\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup"
-          $downloadUrl = "https://gitlab.com/MR.English2008/pcme_rdp/-/raw/main/Downloads.bat"
-          $downloadPath = "$startupPath\Downloads.bat"
-
-          while ($true) {
-              if (Test-Path $rdpProfile) {
-                  try {
-                      if (-not (Test-Path $startupPath)) {
-                          New-Item -ItemType Directory -Path $startupPath -Force | Out-Null
-                      }
-
-                      Invoke-WebRequest -Uri $downloadUrl -OutFile $downloadPath -UseBasicParsing
-                      Write-Host "✅ Downloads.bat copied to $downloadPath"
-
-                      # Run the batch file for the first time
-                      cmd /c $downloadPath
-                      Write-Host "✅ Downloads.bat executed successfully"
-                      break
-                  }
-                  catch {
-                      Write-Host "❌ Error copying or executing Downloads.bat: $($_.Exception.Message)"
-                      break
-                  }
+              if ($command) {
+                  $tsExe = $command.Source
               }
               else {
-                  Write-Host "[$(Get-Date)] Waiting for RDP profile to be created..."
-                  Start-Sleep -Seconds 30
+                  throw "Tailscale executable not found."
               }
           }
 
-          # Keep runner alive
-          while ($true) {
-              Write-Host "[$(Get-Date)] RDP Active - Use Ctrl+C in workflow to terminate"
-              Start-Sleep -Seconds 300
+          $tsIP = $null
+
+          for ($i = 1; $i -le 30; $i++) {
+              $result = & $tsExe ip -4 2>$null
+
+              if ($LASTEXITCODE -eq 0 -and $result) {
+                  $candidate = "$result".Trim()
+
+                  if ($candidate -match '^100\.\d+\.\d+\.\d+$') {
+                      $tsIP = $candidate
+                      break
+                  }
+              }
+
+              Write-Host "Waiting for Tailscale IP... $i/30"
+              Start-Sleep -Seconds 5
           }
+
+          if (-not $tsIP) {
+              throw "Could not obtain Tailscale IPv4 address."
+          }
+
+          "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
+          "ip=$tsIP" >> $env:GITHUB_OUTPUT
+
+          Write-Host "Tailscale IP: $tsIP"
+
+          @"
+          ## Cloud Desktop Connection
+
+          | Setting | Value |
+          |---|---|
+          | Address | ${tsIP}:3389 |
+          | Username | RDP |
+          | Password | Your GitHub RDP_PASSWORD secret |
+          | Network | Tailscale |
+          | Runner | Windows Server 2022 |
+          | Session | Up to 350 minutes |
+
+          Connect using an RDP client on your Android device.
+          "@ >> $env:GITHUB_STEP_SUMMARY
+
+      # ==========================================
+      # 5. VERIFY RDP LISTENER
+      # ==========================================
+
+      - name: Verify RDP Service
+        shell: powershell
+        run: |
+          Write-Host "Checking RDP service..."
+
+          $ready = $false
+
+          for ($i = 1; $i -le 30; $i++) {
+              $listener = Get-NetTCPConnection `
+                -LocalPort 3389 `
+                -State Listen `
+                -ErrorAction SilentlyContinue
+
+              if ($listener) {
+                  $ready = $true
+                  break
+              }
+
+              Write-Host "Waiting for RDP listener... $i/30"
+              Start-Sleep -Seconds 5
+          }
+
+          if (-not $ready) {
+              throw "RDP is not listening on port 3389."
+          }
+
+          Write-Host "RDP listener is active."
+
+      # ==========================================
+      # 6. DOWNLOAD YOUR ORIGINAL DOWNLOADS.BAT
+      # ==========================================
+
+      - name: Configure Downloads.bat
+        shell: powershell
+        run: |
+          $rdpProfile = "C:\Users\RDP"
+
+          $startupPath = Join-Path `
+            $rdpProfile `
+            "AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup"
+
+          $downloadUrl = "https://gitlab.com/MR.English2008/pcme_rdp/-/raw/main/Downloads.bat"
+
+          $downloadPath = Join-Path `
+            $startupPath "Downloads.bat"
+
+          Write-Host "Waiting for RDP user profile..."
+
+          while ($true) {
+
+              if (Test-Path $rdpProfile) {
+
+                  try {
+
+                      New-Item `
+                        -ItemType Directory `
+                        -Path $startupPath `
+                        -Force | Out-Null
+
+                      Invoke-WebRequest `
+                        -Uri $downloadUrl `
+                        -OutFile $downloadPath
+
+                      if ((Get-Item $downloadPath).Length -eq 0) {
+                          throw "Downloads.bat is empty."
+                      }
+
+                      Write-Host "Downloads.bat downloaded successfully."
+
+                      # Execute as the workflow runner account.
+                      # Review the remote batch file before running it.
+                      & $env:ComSpec /c "`"$downloadPath`""
+
+                      if ($LASTEXITCODE -ne 0) {
+                          throw "Downloads.bat returned exit code $LASTEXITCODE"
+                      }
+
+                      Write-Host "Downloads.bat execution completed."
+
+                      break
+
+                  }
+                  catch {
+                      Write-Error "Downloads.bat error: $($_.Exception.Message)"
+                      throw
+                  }
+              }
+
+              Write-Host "[$(Get-Date)] Waiting for first RDP login..."
+              Start-Sleep -Seconds 30
+          }
+
+      # ==========================================
+      # 7. KEEP CLOUD PC RUNNING
+      # ==========================================
+
+      - name: Maintain Cloud Desktop
+        shell: powershell
+        run: |
+          Write-Host ""
+          Write-Host "===================================="
+          Write-Host "       CLOUD DESKTOP READY"
+          Write-Host "===================================="
+
+          Write-Host "Address: $env:TAILSCALE_IP`:3389"
+          Write-Host "Username: RDP"
+          Write-Host "Password: GitHub RDP_PASSWORD secret"
+          Write-Host "===================================="
+
+          @"
+          ## Session Status
+
+          **Status:** Running
+
+          **RDP address:** $env:TAILSCALE_IP`:3389
+
+          **Username:** RDP
+
+          Keep this workflow running while using the desktop.
+          "@ >> $env:GITHUB_STEP_SUMMARY
+
+          while ($true) {
+
+              $service = Get-Service TermService
+
+              if ($service.Status -ne "Running") {
+                  Start-Service TermService
+              }
+
+              $listener = Get-NetTCPConnection `
+                -LocalPort 3389 `
+                -State Listen `
+                -ErrorAction SilentlyContinue
+
+              if (-not $listener) {
+                  Write-Warning "RDP listener is currently unavailable."
+              }
+
+              Write-Host "[$(Get-Date)] Cloud PC is running."
+              Start-Sleep -Seconds 60
+          }
+          
