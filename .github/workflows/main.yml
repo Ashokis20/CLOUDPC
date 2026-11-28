@@ -598,37 +598,6 @@ jobs:
           id rdp
           echo "rdp user is ready."
 
-      - name: Auto-login rdp user (best effort)
-        continue-on-error: true
-        env:
-          RDP_PASS: ${{ secrets.RDP_PASS }}
-        run: |
-          echo "Console owner before: $(stat -f%Su /dev/console)"
-
-          # 1) Official way
-          sudo sysadminctl -autologin set -userName rdp -password "$RDP_PASS" || true
-
-          # 2) Fallback: write /etc/kcpassword by hand and set autoLoginUser
-          sudo env RDP_PASS="$RDP_PASS" python3 - <<'PY'
-          import os
-          key = [0x7D, 0x89, 0x52, 0x23, 0xD2, 0xBC, 0xDD, 0xEA, 0xA3, 0xB9, 0x1F]
-          data = bytearray(os.environ["RDP_PASS"].encode() + b"\x00")
-          while len(data) % 12:
-              data.append(0)
-          out = bytes(b ^ key[i % len(key)] for i, b in enumerate(data))
-          with open("/etc/kcpassword", "wb") as f:
-              f.write(out)
-          os.chmod("/etc/kcpassword", 0o600)
-          PY
-          sudo defaults write /Library/Preferences/com.apple.loginwindow autoLoginUser rdp
-
-          # Restart the login window so it can pick up the auto-login
-          sudo killall loginwindow || true
-          sleep 10
-
-          echo "Console owner after: $(stat -f%Su /dev/console)"
-          sudo sysadminctl -autologin status || true
-
       - name: Enable SSH (Remote Login)
         env:
           SSH_PUBLIC_KEY: ${{ secrets.SSH_PUBLIC_KEY }}
@@ -706,6 +675,14 @@ jobs:
           sudo pmset -a displaysleep 0 sleep 0 disksleep 0
           nohup caffeinate -dimsu >/dev/null 2>&1 &
           echo "Sleep disabled."
+
+      - name: Check desktop session (diagnostics, safe)
+        continue-on-error: true
+        run: |
+          echo "Console owner : $(stat -f%Su /dev/console)"
+          echo "WindowServer  : $(pgrep -x WindowServer >/dev/null && echo running || echo not running)"
+          system_profiler SPDisplaysDataType | grep -iE "chipset|resolution|display" || echo "No display listed"
+          who || true
 
       - name: Maintain session
         env:
