@@ -1,23 +1,132 @@
-name: win 11 + tailscale + RDP + SSH + Mosh
+name: Cloud PC (Windows / Linux / macOS) + Tailscale + RDP + SSH + Mosh
 
 on:
   workflow_dispatch:
+    inputs:
+      os:
+        description: "1) Operating system"
+        required: true
+        default: windows
+        type: choice
+        options:
+          - windows
+          - linux
+          - macos
+      arch:
+        description: "2) Architecture (Mac: arm = Apple Silicon, x64 = Intel)"
+        required: true
+        default: x64
+        type: choice
+        options:
+          - x64
+          - arm
+      windows_version:
+        description: "3) Windows version (only if os = windows)"
+        required: true
+        default: server-2022
+        type: choice
+        options:
+          - server-2022
+          - server-2025
+          - windows-11
+      linux_distro:
+        description: "3) Linux distro (only if os = linux)"
+        required: true
+        default: debian
+        type: choice
+        options:
+          - debian
+          - kali
+          - fedora
+          - arch
+          - ubuntu
+      macos_version:
+        description: "3) macOS version (only if os = macos)"
+        required: true
+        default: macos-15
+        type: choice
+        options:
+          - macos-14
+          - macos-15
+          - macos-15-intel
 
 concurrency:
-  group: cloud-rdp-session
+  group: cloud-session-${{ inputs.os }}
   cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
-  secure-rdp:
-    runs-on: windows-2022
+
+  # ==========================================
+  # PLAN: validate the choice and pick the runner
+  # ==========================================
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      runner: ${{ steps.pick.outputs.runner }}
+    steps:
+      - name: Pick runner
+        id: pick
+        env:
+          OS: ${{ inputs.os }}
+          ARCH: ${{ inputs.arch }}
+          WV: ${{ inputs.windows_version }}
+          DISTRO: ${{ inputs.linux_distro }}
+          MV: ${{ inputs.macos_version }}
+        run: |
+          RUNNER=""
+          if [ "$OS" = "windows" ]; then
+            case "$ARCH/$WV" in
+              x64/server-2022) RUNNER=windows-2022 ;;
+              x64/server-2025) RUNNER=windows-2025 ;;
+              arm/windows-11)  RUNNER=windows-11-arm ;;
+              x64/windows-11)
+                echo "::error::Windows 11 is only available as ARM here. Set arch=arm, or pick a Windows Server version."
+                exit 1 ;;
+              arm/*)
+                echo "::error::Windows ARM is only available as windows-11. Set windows_version=windows-11, or arch=x64."
+                exit 1 ;;
+              *)
+                echo "::error::Unsupported Windows combination."
+                exit 1 ;;
+            esac
+          elif [ "$OS" = "macos" ]; then
+            case "$ARCH/$MV" in
+              arm/macos-14)        RUNNER=macos-14 ;;
+              arm/macos-15)        RUNNER=macos-15 ;;
+              x64/macos-15-intel)  RUNNER=macos-15-intel ;;
+              *)
+                echo "::error::Apple Silicon = arch arm with macos-14 or macos-15. Intel = arch x64 with macos-15-intel."
+                exit 1 ;;
+            esac
+          else
+            if [ "$ARCH" = "arm" ]; then
+              if [ "$DISTRO" = "arch" ]; then
+                echo "::error::Arch Linux has no official ARM image. Pick another distro, or arch=x64."
+                exit 1
+              fi
+              RUNNER=ubuntu-24.04-arm
+            else
+              RUNNER=ubuntu-22.04
+            fi
+          fi
+          echo "Selected runner: $RUNNER"
+          echo "runner=$RUNNER" >> "$GITHUB_OUTPUT"
+
+  # ==========================================
+  # WINDOWS
+  # ==========================================
+  windows:
+    needs: plan
+    if: ${{ inputs.os == 'windows' }}
+    runs-on: ${{ needs.plan.outputs.runner }}
     timeout-minutes: 350
 
     steps:
 
-      # 1. CONFIGURE WINDOWS REMOTE DESKTOP
       - name: Configure Windows RDP
         shell: powershell
         run: |
@@ -35,7 +144,6 @@ jobs:
           Start-Service -Name TermService
           Write-Host "RDP configuration completed."
 
-      # 2. CREATE RDP ADMINISTRATOR ACCOUNT
       - name: Create RDP User
         shell: powershell
         run: |
@@ -59,16 +167,14 @@ jobs:
           }
           Write-Host "RDP account configured successfully."
 
-      # 3. INSTALL AND CONNECT TAILSCALE
       - name: Connect Tailscale
         uses: tailscale/github-action@v4
         with:
           authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
-          hostname: gh-rdp-${{ github.run_id }}
+          hostname: gh-win-${{ github.run_id }}
           version: latest
           log-mode: normal
 
-      # 4. GET TAILSCALE IP ADDRESS
       - name: Get Tailscale IP
         id: tailscale
         shell: powershell
@@ -96,7 +202,6 @@ jobs:
           "ip=$tsIP" >> $env:GITHUB_OUTPUT
           Write-Host "Tailscale IP: $tsIP"
 
-      # 5. VERIFY RDP LISTENER
       - name: Verify RDP Service
         shell: powershell
         run: |
@@ -110,7 +215,6 @@ jobs:
           if (-not $ready) { throw "RDP is not listening on port 3389." }
           Write-Host "RDP listener is active."
 
-      # 6. OPENSSH SERVER (port 22, Tailscale-only)
       - name: Install and configure OpenSSH Server
         shell: powershell
         env:
@@ -137,12 +241,10 @@ jobs:
           Set-Service -Name sshd -StartupType Automatic
           Start-Service sshd
 
-          # PowerShell as default SSH shell
           New-Item -Path "HKLM:\SOFTWARE\OpenSSH" -Force | Out-Null
           New-ItemProperty -Path "HKLM:\SOFTWARE\OpenSSH" -Name DefaultShell `
             -Value "C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" -PropertyType String -Force | Out-Null
 
-          # Password + key auth on
           $cfg = "$env:ProgramData\ssh\sshd_config"
           if (Test-Path $cfg) {
               $text = Get-Content $cfg -Raw
@@ -151,7 +253,6 @@ jobs:
               Set-Content -Path $cfg -Value $text -Encoding ascii
           }
 
-          # Optional: key login via SSH_PUBLIC_KEY secret
           if (-not [string]::IsNullOrWhiteSpace($env:SSH_PUBLIC_KEY)) {
               $akFile = "$env:ProgramData\ssh\administrators_authorized_keys"
               Set-Content -Path $akFile -Value $env:SSH_PUBLIC_KEY.Trim() -Encoding ascii
@@ -159,7 +260,6 @@ jobs:
               Write-Host "Public key installed."
           }
 
-          # Firewall: SSH only from Tailscale
           Get-NetFirewallRule -DisplayName "OpenSSH-Server-In-TCP" -ErrorAction SilentlyContinue | Disable-NetFirewallRule
           Remove-NetFirewallRule -DisplayName "SSH-Tailscale-Only" -ErrorAction SilentlyContinue
           New-NetFirewallRule -DisplayName "SSH-Tailscale-Only" -Direction Inbound -Action Allow `
@@ -172,7 +272,6 @@ jobs:
           }
           Write-Host "OpenSSH server is running."
 
-      # 7. MOSH (via Cygwin) - best effort, never breaks the session
       - name: Install Mosh server (Cygwin)
         continue-on-error: true
         shell: powershell
@@ -206,7 +305,6 @@ jobs:
           Restart-Service sshd
           Write-Host "Mosh server installed."
 
-      # 8. DOWNLOADS.BAT (non-blocking, runs at RDP login)
       - name: Configure Downloads.bat
         shell: powershell
         run: |
@@ -230,15 +328,17 @@ jobs:
           if ($ok) { Write-Host "Downloads.bat installed to Startup (runs at RDP login)." }
           else     { Write-Warning "Downloads.bat could not be downloaded; continuing without it." }
 
-      # 9. SUMMARY + KEEP CLOUD PC RUNNING
       - name: Maintain Cloud Desktop
         shell: powershell
+        env:
+          RUNNER_LABEL: ${{ needs.plan.outputs.runner }}
         run: |
           $ip = $env:TAILSCALE_IP
+          $label = $env:RUNNER_LABEL
 
           Write-Host ""
           Write-Host "===================================="
-          Write-Host "       CLOUD DESKTOP READY"
+          Write-Host "  WINDOWS READY ($label)"
           Write-Host "===================================="
           Write-Host "RDP : ${ip}:3389   (user: RDP)"
           Write-Host "SSH : ssh RDP@${ip}"
@@ -246,7 +346,7 @@ jobs:
           Write-Host "===================================="
 
           @"
-          ## Cloud Desktop Ready
+          ## Windows Ready ($label)
 
           | Service | Connect with |
           |---|---|
@@ -265,3 +365,159 @@ jobs:
               Write-Host "[$(Get-Date)] Cloud PC is running."
               Start-Sleep -Seconds 60
           }
+
+  # ==========================================
+  # LINUX
+  # ==========================================
+  linux:
+    needs: plan
+    if: ${{ inputs.os == 'linux' }}
+    runs-on: ${{ needs.plan.outputs.runner }}
+    timeout-minutes: 350
+
+    steps:
+
+      - name: Connect Tailscale
+        uses: tailscale/github-action@v4
+        with:
+          authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
+          hostname: gh-${{ inputs.linux_distro }}-${{ github.run_id }}
+          version: latest
+          log-mode: normal
+
+      - name: Start container
+        env:
+          DISTRO: ${{ inputs.linux_distro }}
+        run: |
+          case "$DISTRO" in
+            debian) IMAGE=debian:stable ;;
+            kali)   IMAGE=kalilinux/kali-rolling ;;
+            fedora) IMAGE=fedora:latest ;;
+            arch)   IMAGE=archlinux:latest ;;
+            ubuntu) IMAGE=ubuntu:24.04 ;;
+            *) echo "Unknown distro"; exit 1 ;;
+          esac
+
+          sudo systemctl stop ssh.socket ssh 2>/dev/null || true
+          docker run -d --name box --init --privileged --network host --shm-size=2g "$IMAGE" sleep infinity
+          docker ps
+
+      - name: Set up Debian-family
+        if: ${{ inputs.linux_distro == 'debian' || inputs.linux_distro == 'kali' || inputs.linux_distro == 'ubuntu' }}
+        env:
+          RDP_PASS: MR.English2008
+        run: |
+          docker exec -i -e RDP_PASS="$RDP_PASS" box bash -s <<'EOF'
+          set -e
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y openssh-server mosh sudo passwd dbus dbus-x11 procps iproute2 nano curl ca-certificates
+          apt-get install -y xfce4 xfce4-terminal xrdp xorgxrdp
+
+          useradd -m -s /bin/bash rdp
+          echo "rdp:$RDP_PASS" | chpasswd
+          echo "rdp ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/rdp
+          chmod 440 /etc/sudoers.d/rdp
+          echo "xfce4-session" > /home/rdp/.xsession
+          chown rdp:rdp /home/rdp/.xsession
+          adduser xrdp ssl-cert || true
+
+          echo "LANG=C.UTF-8" >> /etc/environment
+          echo "LC_ALL=C.UTF-8" >> /etc/environment
+          sed -i '1i PasswordAuthentication yes' /etc/ssh/sshd_config
+
+          mkdir -p /run/sshd /run/dbus /run/xrdp /var/run/xrdp
+          dbus-daemon --system --fork || true
+          ssh-keygen -A
+          /usr/sbin/sshd
+          /usr/sbin/xrdp-sesman
+          /usr/sbin/xrdp
+          EOF
+
+      - name: Set up Fedora
+        if: ${{ inputs.linux_distro == 'fedora' }}
+        env:
+          RDP_PASS: MR.English2008
+        run: |
+          docker exec -i -e RDP_PASS="$RDP_PASS" box bash -s <<'EOF'
+          set -e
+          dnf install -y openssh-server mosh sudo passwd shadow-utils procps-ng iproute hostname dbus-daemon dbus-x11 nano openssl
+          dnf install -y @xfce-desktop-environment xrdp xorgxrdp xorg-x11-xinit-session
+
+          useradd -m -s /bin/bash rdp
+          echo "rdp:$RDP_PASS" | chpasswd
+          echo "rdp ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/rdp
+          chmod 440 /etc/sudoers.d/rdp
+          printf 'startxfce4\n' > /home/rdp/.Xclients
+          printf 'startxfce4\n' > /home/rdp/.xsession
+          chmod +x /home/rdp/.Xclients /home/rdp/.xsession
+          chown rdp:rdp /home/rdp/.Xclients /home/rdp/.xsession
+
+          echo "LANG=C.UTF-8" >> /etc/environment
+          echo "LC_ALL=C.UTF-8" >> /etc/environment
+          sed -i '1i PasswordAuthentication yes' /etc/ssh/sshd_config
+
+          mkdir -p /run/dbus /run/xrdp /var/run/xrdp
+          dbus-daemon --system --fork || true
+          ssh-keygen -A
+          /usr/sbin/sshd
+          /usr/sbin/xrdp-sesman
+          /usr/sbin/xrdp
+          EOF
+
+      - name: Set up Arch
+        if: ${{ inputs.linux_distro == 'arch' }}
+        env:
+          RDP_PASS: MR.English2008
+        run: |
+          docker exec -i -e RDP_PASS="$RDP_PASS" box bash -s <<'EOF'
+          set -e
+          pacman -Syu --noconfirm --needed openssh mosh sudo nano
+
+          useradd -m -s /bin/bash rdp
+          echo "rdp:$RDP_PASS" | chpasswd
+          echo "rdp ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/rdp
+          chmod 440 /etc/sudoers.d/rdp
+
+          echo "LANG=C.UTF-8" >> /etc/environment
+          echo "LC_ALL=C.UTF-8" >> /etc/environment
+          sed -i '1i PasswordAuthentication yes' /etc/ssh/sshd_config
+
+          ssh-keygen -A
+          /usr/bin/sshd
+          EOF
+
+      - name: Verify services
+        run: |
+          for i in $(seq 1 20); do
+            if sudo ss -tln | grep -q ':22 '; then echo "SSH is listening."; break; fi
+            echo "Waiting for SSH... $i/20"; sleep 3
+          done
+          sudo ss -tln | grep -q ':22 ' || { echo "SSH is not listening"; docker logs box | tail -n 50; exit 1; }
+          sudo ss -tln | grep ':3389 ' && echo "RDP is listening." || echo "No RDP on this distro (terminal only)."
+
+      - name: Maintain session
+        env:
+          DISTRO: ${{ inputs.linux_distro }}
+          ARCH: ${{ inputs.arch }}
+        run: |
+          IP=""
+          for i in $(seq 1 30); do
+            IP=$(sudo tailscale ip -4 2>/dev/null | head -n1)
+            [ -n "$IP" ] && break
+            echo "Waiting for Tailscale IP... $i/30"; sleep 5
+          done
+          [ -z "$IP" ] && { echo "No Tailscale IP"; exit 1; }
+
+          echo "===================================="
+          echo "  $DISTRO ($ARCH) READY"
+          echo "SSH : ssh rdp@$IP"
+          echo "MOSH: mosh rdp@$IP"
+          case "$DISTRO" in
+            debian|kali|fedora|ubuntu) echo "RDP : $IP:3389 (user: rdp)" ;;
+          esac
+          echo "===================================="
+
+          {
+            echo "## $DISTRO ($ARCH) ready"
+           
