@@ -612,27 +612,6 @@ jobs:
           sudo ln -sf "$MOSH_BIN" /usr/local/bin/mosh-server
           echo "Mosh server installed at $MOSH_BIN"
 
-      - name: Auto-login runner (desktop session for VNC)
-        continue-on-error: true
-        env:
-          RDP_PASS: MR.English2008
-        run: |
-          echo "Console owner before: $(stat -f%Su /dev/console)"
-          sudo dscl . -passwd /Users/runner "$RDP_PASS" || true
-          sudo sysadminctl -autologin set -userName runner -password "$RDP_PASS" || true
-          sudo killall loginwindow || true
-          for i in $(seq 1 15); do
-            OWNER="$(stat -f%Su /dev/console)"
-            echo "Console owner: $OWNER ($i/15)"
-            [ "$OWNER" = "runner" ] && break
-            sleep 4
-          done
-          if [ "$(stat -f%Su /dev/console)" = "runner" ]; then
-            echo "Desktop session is active."
-          else
-            echo "No desktop session (VNC may show black). SSH and Mosh still work."
-          fi
-
       - name: Enable VNC for AVNC (Screen Sharing)
         continue-on-error: true
         env:
@@ -681,8 +660,7 @@ jobs:
           echo "  macOS READY ($RUNNER_LABEL)"
           echo "AVNC: Address $IP | Port 5900 | VNC server: $VNC_STATE"
           echo "      Desktop owner: $CONSOLE (runner = screen works, root = black)"
-          echo "      Security VncAuth: empty username, password = first 8 chars"
-          echo "      Security macOS : user runner, full password"
+          echo "      Security = VncAuth, empty username, password = first 8 chars"
           echo "SSH : ssh rdp@$IP"
           echo "MOSH: mosh rdp@$IP"
           echo "===================================="
