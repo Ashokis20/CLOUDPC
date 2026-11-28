@@ -43,12 +43,14 @@ on:
       macos_version:
         description: "3) macOS version (only if os = macos)"
         required: true
-        default: macos-15
+        default: macos-26
         type: choice
         options:
-          - macos-14
           - macos-15
+          - macos-26
+          - macos-27
           - macos-15-intel
+          - macos-26-intel
 
 concurrency:
   group: cloud-session-${{ inputs.os }}
@@ -95,11 +97,13 @@ jobs:
             esac
           elif [ "$OS" = "macos" ]; then
             case "$ARCH/$MV" in
-              arm/macos-14)        RUNNER=macos-14 ;;
               arm/macos-15)        RUNNER=macos-15 ;;
+              arm/macos-26)        RUNNER=macos-26 ;;
+              arm/macos-27)        RUNNER=xcode-27 ;;
               x64/macos-15-intel)  RUNNER=macos-15-intel ;;
+              x64/macos-26-intel)  RUNNER=macos-26-intel ;;
               *)
-                echo "::error::Apple Silicon = arch arm with macos-14 or macos-15. Intel = arch x64 with macos-15-intel."
+                echo "::error::Apple Silicon = arch arm with macos-15, macos-26 or macos-27. Intel = arch x64 with macos-15-intel or macos-26-intel."
                 exit 1 ;;
             esac
           else
@@ -520,7 +524,7 @@ jobs:
 
           {
             echo "## $DISTRO ($ARCH) ready"
-                       echo ""
+            echo ""
             echo "| Service | Connect with |"
             echo "|---|---|"
             echo "| SSH | ssh rdp@$IP (Termius, port 22) |"
@@ -556,6 +560,7 @@ jobs:
           hostname: gh-mac-${{ github.run_id }}
           version: latest
           log-mode: normal
+          use-cache: 'true'
 
       - name: Create rdp user
         env:
@@ -602,6 +607,7 @@ jobs:
           brew install mosh
           MOSH_BIN="$(command -v mosh-server)"
           [ -n "$MOSH_BIN" ] || { echo "mosh-server not found"; exit 1; }
+          # Make it visible to non-interactive SSH sessions (default PATH has /usr/local/bin)
           sudo mkdir -p /usr/local/bin
           sudo ln -sf "$MOSH_BIN" /usr/local/bin/mosh-server
           echo "Mosh server installed at $MOSH_BIN"
@@ -611,6 +617,7 @@ jobs:
         env:
           RDP_PASS: MR.English2008
         run: |
+          # Legacy VNC password (works with aVNC). VNC passwords are limited to 8 characters.
           VNC_PASS="${RDP_PASS:0:8}"
           sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart \
             -activate -configure -access -on \
