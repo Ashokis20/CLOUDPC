@@ -70,6 +70,19 @@ jobs:
     outputs:
       runner: ${{ steps.pick.outputs.runner }}
     steps:
+      - name: Check RDP_PASS secret
+        env:
+          RDP_PASS: ${{ secrets.RDP_PASS }}
+        run: |
+          if [ -z "$RDP_PASS" ]; then
+            echo "::error::Secret RDP_PASS is missing. Add it in Settings > Secrets and variables > Actions."
+            exit 1
+          fi
+          if [ "${#RDP_PASS}" -lt 8 ]; then
+            echo "::error::RDP_PASS must be at least 8 characters."
+            exit 1
+          fi
+
       - name: Pick runner
         id: pick
         env:
@@ -150,8 +163,10 @@ jobs:
 
       - name: Create RDP User
         shell: powershell
+        env:
+          RDP_PASS: ${{ secrets.RDP_PASS }}
         run: |
-          $password = "MR.English2008"
+          $password = $env:RDP_PASS
 
           $securePass = ConvertTo-SecureString $password -AsPlainText -Force
           $user = Get-LocalUser -Name "RDP" -ErrorAction SilentlyContinue
@@ -309,19 +324,26 @@ jobs:
           Restart-Service sshd
           Write-Host "Mosh server installed."
 
-      - name: Configure Downloads.bat
+      - name: Configure Downloads.bat (optional)
+        continue-on-error: true
         shell: powershell
+        env:
+          DOWNLOADS_URL: ${{ secrets.DOWNLOADS_URL }}
         run: |
+          if ([string]::IsNullOrWhiteSpace($env:DOWNLOADS_URL)) {
+              Write-Host "DOWNLOADS_URL secret not set; skipping Downloads.bat."
+              exit 0
+          }
+
           $startupPath = "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp"
           $downloadPath = Join-Path $startupPath "Downloads.bat"
-          $downloadUrl = "https://gitlab.com/MR.English2008/pcme_rdp/-/raw/main/Downloads.bat"
 
           New-Item -ItemType Directory -Path $startupPath -Force | Out-Null
 
           $ok = $false
           for ($i = 1; $i -le 3; $i++) {
               try {
-                  Invoke-WebRequest -Uri $downloadUrl -OutFile $downloadPath -UseBasicParsing
+                  Invoke-WebRequest -Uri $env:DOWNLOADS_URL -OutFile $downloadPath -UseBasicParsing
                   if ((Get-Item $downloadPath).Length -gt 0) { $ok = $true; break }
               } catch {
                   Write-Warning "Download attempt $i failed: $($_.Exception.Message)"
@@ -409,7 +431,7 @@ jobs:
       - name: Set up Debian-family
         if: ${{ inputs.linux_distro == 'debian' || inputs.linux_distro == 'kali' || inputs.linux_distro == 'ubuntu' }}
         env:
-          RDP_PASS: MR.English2008
+          RDP_PASS: ${{ secrets.RDP_PASS }}
         run: |
           docker exec -i -e RDP_PASS="$RDP_PASS" box bash -s <<'EOF'
           set -e
@@ -441,7 +463,7 @@ jobs:
       - name: Set up Fedora
         if: ${{ inputs.linux_distro == 'fedora' }}
         env:
-          RDP_PASS: MR.English2008
+          RDP_PASS: ${{ secrets.RDP_PASS }}
         run: |
           docker exec -i -e RDP_PASS="$RDP_PASS" box bash -s <<'EOF'
           set -e
@@ -472,7 +494,7 @@ jobs:
       - name: Set up Arch
         if: ${{ inputs.linux_distro == 'arch' }}
         env:
-          RDP_PASS: MR.English2008
+          RDP_PASS: ${{ secrets.RDP_PASS }}
         run: |
           docker exec -i -e RDP_PASS="$RDP_PASS" box bash -s <<'EOF'
           set -e
@@ -564,7 +586,7 @@ jobs:
 
       - name: Create rdp user
         env:
-          RDP_PASS: MR.English2008
+          RDP_PASS: ${{ secrets.RDP_PASS }}
         run: |
           if id rdp >/dev/null 2>&1; then
             sudo dscl . -passwd /Users/rdp "$RDP_PASS"
@@ -615,10 +637,11 @@ jobs:
       - name: Enable VNC for AVNC (Screen Sharing)
         continue-on-error: true
         env:
-          RDP_PASS: MR.English2008
+          RDP_PASS: ${{ secrets.RDP_PASS }}
         run: |
           # Legacy VNC password (max 8 chars) AND macOS user login both enabled
           VNC_PASS="${RDP_PASS:0:8}"
+          echo "::add-mask::$VNC_PASS"
           sudo /System/Library/CoreServices/RemoteManagement/ARDAgent.app/Contents/Resources/kickstart \
             -activate -configure \
             -allowAccessFor -allUsers -privs -all \
