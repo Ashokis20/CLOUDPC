@@ -623,16 +623,29 @@ jobs:
           echo "SSH is not listening on port 22."
           exit 1
 
-      - name: Install Mosh server
+      - name: Install Mosh server (background)
         continue-on-error: true
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
+          HOMEBREW_NO_ENV_HINTS: 1
         run: |
-          brew install mosh
-          MOSH_BIN="$(command -v mosh-server)"
-          [ -n "$MOSH_BIN" ] || { echo "mosh-server not found"; exit 1; }
-          # Make it visible to non-interactive SSH sessions (default PATH has /usr/local/bin)
-          sudo mkdir -p /usr/local/bin
-          sudo ln -sf "$MOSH_BIN" /usr/local/bin/mosh-server
-          echo "Mosh server installed at $MOSH_BIN"
+          # Brew may compile mosh from source (slow on Intel / new macOS).
+          # Run it in the background so VNC and the session start right away.
+          nohup bash -c '
+            brew install mosh > /tmp/mosh-install.log 2>&1
+            MOSH_BIN="$(command -v mosh-server)"
+            if [ -n "$MOSH_BIN" ]; then
+              # Make it visible to non-interactive SSH sessions
+              sudo mkdir -p /usr/local/bin
+              sudo ln -sf "$MOSH_BIN" /usr/local/bin/mosh-server
+              echo "MOSH_READY" >> /tmp/mosh-install.log
+            else
+              echo "MOSH_FAILED" >> /tmp/mosh-install.log
+            fi
+          ' >/dev/null 2>&1 &
+          disown
+          echo "Mosh install started in background. Log: /tmp/mosh-install.log"
 
       - name: Enable VNC for AVNC (Screen Sharing)
         continue-on-error: true
@@ -679,11 +692,16 @@ jobs:
           sudo lsof -iTCP:5900 -sTCP:LISTEN >/dev/null 2>&1 && VNC_STATE="running"
           CONSOLE="$(stat -f%Su /dev/console)"
 
+          MOSH_STATE="installing (check /tmp/mosh-install.log)"
+          grep -q MOSH_READY /tmp/mosh-install.log 2>/dev/null && MOSH_STATE="ready"
+          grep -q MOSH_FAILED /tmp/mosh-install.log 2>/dev/null && MOSH_STATE="failed"
+
           echo "===================================="
           echo "  macOS READY ($RUNNER_LABEL)"
           echo "AVNC: Address $IP | Port 5900 | VNC server: $VNC_STATE"
           echo "      Desktop owner: $CONSOLE (runner = screen works, root = black)"
           echo "      Security = VncAuth, empty username, password = first 8 chars"
+          echo "Mosh install: $MOSH_STATE"
           echo "SSH : ssh rdp@$IP"
           echo "MOSH: mosh rdp@$IP"
           echo "===================================="
